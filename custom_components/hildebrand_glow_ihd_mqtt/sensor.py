@@ -5,13 +5,13 @@ from datetime import datetime, time, timedelta, tzinfo
 import json
 import logging
 import re
-from typing import Iterable
+from typing import Callable, Iterable
 from zoneinfo import ZoneInfo
 
 from homeassistant.components import mqtt
 from homeassistant.components.mqtt.models import ReceiveMessage
 from homeassistant.components.sensor import (
-    SensorEntity,
+    RestoreSensor,
     SensorDeviceClass,
     SensorStateClass,
 )
@@ -25,7 +25,6 @@ from homeassistant.const import (
 )
 from homeassistant.core import callback
 from homeassistant.helpers.entity import DeviceInfo, EntityCategory
-from homeassistant.helpers.restore_state import RestoreEntity  # NEW
 from homeassistant.util import slugify
 
 from .const import (
@@ -43,6 +42,45 @@ _LOGGER = logging.getLogger(__name__)
 # glow/XXXXXXYYYYYY/STATE                   {"software":"v1.8.12","timestamp":"2022-06-11T20:54:53Z","hardware":"GLOW-IHD-01-1v4-SMETS2","ethmac":"1234567890AB","smetsversion":"SMETS2","eui":"12:34:56:78:91:23:45","zigbee":"1.2.5","han":{"rssi":-75,"status":"joined","lqi":100}}
 # glow/XXXXXXYYYYYY/SENSOR/electricitymeter {"electricitymeter":{"timestamp":"2022-06-11T20:38:00Z","energy":{"export":{"cumulative":0.000,"units":"kWh"},"import":{"cumulative":6613.405,"day":13.252,"week":141.710,"month":293.598,"units":"kWh","mpan":"1234","supplier":"ABC ENERGY","price":{"unitrate":0.04998,"standingcharge":0.24030}}},"power":{"value":0.951,"units":"kW"}}}
 # glow/XXXXXXYYYYYY/SENSOR/gasmeter         {"gasmeter":{"timestamp":"2022-06-11T20:53:52Z","energy":{"export":{"cumulative":0.000,"units":"kWh"},"import":{"cumulative":17940.852,"day":11.128,"week":104.749,"month":217.122,"units":"kWh","mprn":"1234","supplier":"---","price":{"unitrate":0.07320,"standingcharge":0.17850}}},"power":{"value":0.000,"units":"kW"}}}
+
+
+def _electricity_cost_today(meter: dict) -> float | None:
+    """Return today's cost, or None while the meter has not published its prices.
+
+    Some suppliers (and an IHD that has not been provisioned yet) publish null
+    for the unit rate and standing charge.
+    """
+    import_ = meter["energy"]["import"]
+    price = import_["price"]
+    standing_charge = price["standingcharge"]
+    unit_rate = price["unitrate"]
+    day = import_["day"]
+    if standing_charge is None or unit_rate is None or day is None:
+        return None
+    return round(standing_charge + day * unit_rate, 2)
+
+
+# The IHD reports the day/week/month gas volumes (dayvol, weekvol, monthvol) in
+# the unit named by dayweekmonthvolunits: kWh on most devices, where they repeat
+# day/week/month, and m3 on others (#98). The cumulative volume is always m3.
+GAS_PERIOD_VOLUME_UNITS = {
+    "kWh": (SensorDeviceClass.ENERGY, UnitOfEnergy.KILO_WATT_HOUR),
+    "m3": (SensorDeviceClass.GAS, UnitOfVolume.CUBIC_METERS),
+}
+
+GAS_PERIOD_VOLUME = {
+    # Until the first gas message (or a restored state) says otherwise, kWh, the
+    # unit these sensors had before 1.9.2. Payloads without the field stay kWh.
+    "device_class": SensorDeviceClass.ENERGY,
+    "unit_of_measurement": UnitOfEnergy.KILO_WATT_HOUR,
+    "units_func": lambda js: js["gasmeter"]["energy"]["import"].get(
+        "dayweekmonthvolunits", "kWh"
+    ),
+    "units_by_name": GAS_PERIOD_VOLUME_UNITS,
+    "state_class": SensorStateClass.TOTAL_INCREASING,
+    "icon": "mdi:fire",
+}
+
 
 STATE_SENSORS = [
     {
@@ -204,27 +242,18 @@ GAS_SENSORS = [
         "ignore_zero_values": True,
     },
     {
+        **GAS_PERIOD_VOLUME,
         "name": "Smart Meter Gas: Import Vol (Today)",
-        "device_class": SensorDeviceClass.GAS,
-        "unit_of_measurement": UnitOfVolume.CUBIC_METERS,
-        "state_class": SensorStateClass.TOTAL_INCREASING,
-        "icon": "mdi:fire",
         "func": lambda js: js["gasmeter"]["energy"]["import"]["dayvol"],
     },
     {
+        **GAS_PERIOD_VOLUME,
         "name": "Smart Meter Gas: Import Vol (This week)",
-        "device_class": SensorDeviceClass.GAS,
-        "unit_of_measurement": UnitOfVolume.CUBIC_METERS,
-        "state_class": SensorStateClass.TOTAL_INCREASING,
-        "icon": "mdi:fire",
         "func": lambda js: js["gasmeter"]["energy"]["import"]["weekvol"],
     },
     {
+        **GAS_PERIOD_VOLUME,
         "name": "Smart Meter Gas: Import Vol (This month)",
-        "device_class": SensorDeviceClass.GAS,
-        "unit_of_measurement": UnitOfVolume.CUBIC_METERS,
-        "state_class": SensorStateClass.TOTAL_INCREASING,
-        "icon": "mdi:fire",
         "func": lambda js: js["gasmeter"]["energy"]["import"]["monthvol"],
     },
     {
@@ -304,7 +333,10 @@ async def async_setup_entry(hass, config_entry, async_add_entities):
 
     # the config is defaulted to + which happens to mean we will subscribe to all devices
     device_mac = hass.data[DOMAIN][config_entry.entry_id][CONF_DEVICE_ID]
-    topic_prefix = hass.data[DOMAIN][config_entry.entry_id][CONF_TOPIC_PREFIX] or DEFAULT_TOPIC_PREFIX
+    topic_prefix = (
+        hass.data[DOMAIN][config_entry.entry_id][CONF_TOPIC_PREFIX]
+        or DEFAULT_TOPIC_PREFIX
+    )
     time_zone_electricity = hass.data[DOMAIN][config_entry.entry_id][
         CONF_TIME_ZONE_ELECTRICITY
     ]
@@ -375,7 +407,11 @@ class HildebrandGlowMqttSensorUpdateGroup:
     """Representation of Hildebrand Glow MQTT Meter Sensors that all get updated together."""
 
     def __init__(
-        self, device_id: str, topic_regex: str, meters: Iterable, time_zone: str | None = None
+        self,
+        device_id: str,
+        topic_regex: str,
+        meters: Iterable,
+        time_zone: str | None = None,
     ) -> None:
         """Initialize the sensor collection."""
         self._topic_regex = re.compile(topic_regex)
@@ -395,12 +431,12 @@ class HildebrandGlowMqttSensorUpdateGroup:
                 sensor.process_update(parsed_data)
 
     @property
-    def all_sensors(self) -> Iterable["HildebrandGlowMqttSensor"]:
+    def all_sensors(self) -> Iterable[HildebrandGlowMqttSensor]:
         """Return all meters."""
         return self._sensors
 
 
-class HildebrandGlowMqttSensor(RestoreEntity, SensorEntity):
+class HildebrandGlowMqttSensor(RestoreSensor):
     """Representation of a room sensor that is updated via MQTT."""
 
     def __init__(
@@ -417,6 +453,8 @@ class HildebrandGlowMqttSensor(RestoreEntity, SensorEntity):
         ignore_zero_values=False,
         error_response_values=None,
         meter_interval: MeterInterval | None = None,
+        units_func: Callable[[dict], str] | None = None,
+        units_by_name: dict[str, tuple[SensorDeviceClass, str]] | None = None,
     ) -> None:
         """Initialize the sensor."""
         self._device_id = device_id
@@ -436,6 +474,9 @@ class HildebrandGlowMqttSensor(RestoreEntity, SensorEntity):
         self._ignore_zero_values = ignore_zero_values
         self._error_response_values = error_response_values
         self._meter_interval = meter_interval
+        self._units_func = units_func
+        self._units_by_name = units_by_name
+        self._units_reported = False
         self._attr_device_info = DeviceInfo(
             connections={("mac", device_id)},
             manufacturer="Hildebrand Technology Limited",
@@ -453,30 +494,11 @@ class HildebrandGlowMqttSensor(RestoreEntity, SensorEntity):
         self._prev_rate: float | None = None
         self._last_reset_utc: str | None = None
 
-    async def async_added_to_hass(self) -> None:
-        """Restore state for cost accrual sensor."""
-        await super().async_added_to_hass()
-        if self._attr_name != "Smart Meter Electricity: Cost (Today)":
-            return
-        last_state = await self.async_get_last_state()
-        if last_state:
-            try:
-                self._attr_native_value = float(last_state.state)
-            except (TypeError, ValueError):
-                self._attr_native_value = None
-            # restore attrs if present
-            attrs = last_state.attributes or {}
-            try:
-                self._cost_accum = float(attrs.get("cost_accum", 0.0))
-            except (TypeError, ValueError):
-                self._cost_accum = 0.0
-            self._prev_kwh = _to_float_or_none(attrs.get("prev_kwh"))
-            self._prev_rate = _to_float_or_none(attrs.get("prev_rate"))
-            self._last_reset_utc = attrs.get("last_reset_utc")
-
     @staticmethod
     def determine_last_reset(
-        message_datetime: datetime, meter_timezone: tzinfo, meter_interval: MeterInterval
+        message_datetime: datetime,
+        meter_timezone: tzinfo,
+        meter_interval: MeterInterval,
     ) -> datetime:
         """Return midnight of the meter's reset interval in UTC."""
         meter_datetime = message_datetime.astimezone(meter_timezone)
@@ -496,27 +518,64 @@ class HildebrandGlowMqttSensor(RestoreEntity, SensorEntity):
     @staticmethod
     def get_message_datetime(mqtt_data) -> datetime:
         """Return the message timestamp as a datetime."""
-        ts = (
+        timestamp = (
             mqtt_data.get("timestamp")
             or mqtt_data.get("electricitymeter", {}).get("timestamp")
-        or mqtt_data.get("gasmeter", {}).get("timestamp")
+            or mqtt_data.get("gasmeter", {}).get("timestamp")
         )
-        if not ts:
-            raise ValueError("Valid timestamp not present in MQTT data.")
-        if ts.endswith("Z"):
-            ts = ts[:-1] + "+00:00"
         try:
-            return datetime.fromisoformat(ts)
-        except (TypeError, ValueError):
+            return datetime.fromisoformat(timestamp)
+        except TypeError, ValueError:
             raise ValueError("Valid timestamp not present in MQTT data.")
+
+    async def async_added_to_hass(self) -> None:
+        """Restore the IHD unit and, for the cost sensor, its accumulated state."""
+        await super().async_added_to_hass()
+
+        last_sensor_data = await self.async_get_last_sensor_data()
+        last_state = await self.async_get_last_state()
+
+        # Restore the unit the IHD reported before the restart.
+        if (
+            last_sensor_data is not None
+            and self._units_by_name
+            and not self._units_reported
+        ):
+            for device_class, unit in self._units_by_name.values():
+                if unit == last_sensor_data.native_unit_of_measurement:
+                    self._attr_device_class = device_class
+                    self._attr_native_unit_of_measurement = unit
+
+        """Restore state for cost accrual sensor."""
+        if self._attr_name != "Smart Meter Electricity: Cost (Today)":
+            return
+        if last_state is None:
+            return
+
+        try:
+            self._attr_native_value = float(last_state.native_value)
+        except AttributeError, TypeError, ValueError:
+            self._attr_native_value = None
+
+        # restore attrs if present
+        attrs = last_state.attributes or {}
+        try:
+            self._cost_accum = float(attrs.get("cost_accum", 0.0))
+        except TypeError, ValueError:
+            self._cost_accum = 0.0
+        self._prev_kwh = _to_float_or_none(attrs.get("prev_kwh"))
+        self._prev_rate = _to_float_or_none(attrs.get("prev_rate"))
+        self._last_reset_utc = attrs.get("last_reset_utc")
 
     def process_update(self, mqtt_data) -> None:
         """Update the state of the sensor."""
-
         # Special case: Incremental accrual for Electricity Cost (Today)
         if self._attr_name == "Smart Meter Electricity: Cost (Today)":
+            # just check costs are valid
             em = mqtt_data.get("electricitymeter", {})
             energy = em.get("energy", {}).get("import", {})
+            if _electricity_cost_today(em) == None:
+                return
             price = energy.get("price", {}) or {}
             today_kwh = float(energy.get("day") or 0.0)
             unit_rate = float(price.get("unitrate") or 0.0)
@@ -524,8 +583,12 @@ class HildebrandGlowMqttSensor(RestoreEntity, SensorEntity):
 
             # Determine last reset in UTC using the configured meter timezone
             msg_dt = self.get_message_datetime(mqtt_data)
-            tz_value = self._time_zone or (self.hass.config.time_zone if self.hass and self.hass.config else "UTC")
-            last_reset_utc_dt = self.determine_last_reset(msg_dt, ZoneInfo(tz_value), MeterInterval.DAY)
+            tz_value = self._time_zone or (
+                self.hass.config.time_zone if self.hass and self.hass.config else "UTC"
+            )
+            last_reset_utc_dt = self.determine_last_reset(
+                msg_dt, ZoneInfo(tz_value), MeterInterval.DAY
+            )
             last_reset_utc_str = last_reset_utc_dt.isoformat()
 
             # Meter-day rollover handling
@@ -540,7 +603,9 @@ class HildebrandGlowMqttSensor(RestoreEntity, SensorEntity):
             prev_kwh = self._prev_kwh if self._prev_kwh is not None else today_kwh
             prev_rate = self._prev_rate if self._prev_rate is not None else unit_rate
             delta = max(today_kwh - float(prev_kwh), 0.0)
-            self._cost_accum = float(self._cost_accum or 0.0) + delta * float(prev_rate or 0.0)
+            self._cost_accum = float(self._cost_accum or 0.0) + delta * float(
+                prev_rate or 0.0
+            )
 
             # Trackers advance
             self._prev_kwh = today_kwh
@@ -559,18 +624,24 @@ class HildebrandGlowMqttSensor(RestoreEntity, SensorEntity):
             return
 
         # Default behavior for all other sensors
+
         try:
             new_value = self._func(mqtt_data)
+            if self._units_by_name:
+                units = self._units_by_name[self._units_func(mqtt_data)]
         except (KeyError, TypeError) as err:
-            # A payload without this field must not break the other sensors or
-            # flood the log, so keep the previous state.
+            # A payload without this field, or in a unit this integration does
+            # not know, must not break the other sensors or flood the log, so
+            # keep the previous state.
             _LOGGER.debug(
-                "Skipped update of %s, payload is missing a value: %r",
+                "Skipped update of %s, payload has no usable value: %r",
                 self._attr_unique_id,
                 err,
             )
             return
-
+        if self._units_by_name:
+            self._attr_device_class, self._attr_native_unit_of_measurement = units
+            self._units_reported = True
         if self._ignore_zero_values and new_value == 0:
             _LOGGER.debug(
                 "Ignored new value of %s on %s.", new_value, self._attr_unique_id
@@ -588,10 +659,9 @@ class HildebrandGlowMqttSensor(RestoreEntity, SensorEntity):
         zoneInfo = None
         if self._time_zone:
             zoneInfo = self._time_zone
-        elif (self.hass is not None and 
-              self.hass.config is not None):
+        elif self.hass is not None and self.hass.config is not None:
             zoneInfo = self.hass.config.time_zone
-            
+
         if zoneInfo and self._last_reset_reported and self._meter_interval:
             try:
                 message_datetime = self.get_message_datetime(mqtt_data)
@@ -623,5 +693,5 @@ class HildebrandGlowMqttSensor(RestoreEntity, SensorEntity):
 def _to_float_or_none(val):
     try:
         return float(val)
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return None
